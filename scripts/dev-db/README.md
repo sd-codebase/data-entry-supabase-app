@@ -48,7 +48,7 @@ npm run devdb:rollback -- <log file>       # undo one promotion (logs in emt-dev
 ```
 
 - Compares dev and prod by `id`: courses, subjects, chapters, topics, paragraphs, questions, set_tests.
-- Questions go only if `verified_in_app` is true; unverified new/changed ones are shown as HOLD.
+- Full sync, no verified/active gate (user rule 2026-11-27 and 2026-12-11): everything new or changed goes. Only HOLD: a new question whose question+answer already exists in prod (unique index).
 - A passage goes only when every question using it is verified.
 - A question whose question+answer already exists in prod under another id is blocked.
 - Never deletes in prod. Items only in prod are listed as prod-only.

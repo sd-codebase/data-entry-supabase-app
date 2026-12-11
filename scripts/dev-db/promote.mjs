@@ -41,10 +41,16 @@ const BACKEND_DIR = {
   neet: "/var/www/apps/neet-backend",
   jeeadvanced: "/var/www/apps/jeeadvanced-backend",
   mpscgs: "/var/www/apps/mpscgs-backend",
+  mhtcetpcm: "/var/www/apps/mhtcetpcm-backend",
+  mhtcetpcb: "/var/www/apps/mhtcetpcb-backend",
+  policebharti: "/var/www/apps/policebharti-backend",
 };
 
 // parents first (rollback runs in reverse)
-const COLLECTIONS = ["courses", "subjects", "chapters", "topics", "paragraphs", "questions", "set_tests"];
+let COLLECTIONS = ["courses", "subjects", "chapters", "topics", "paragraphs", "questions", "set_tests"];
+const PYQ_COLLECTIONS = ["pyq_papers", "pyq_paragraphs", "pyq_questions"]; // --pyq mode (past-year papers)
+const PROD_OWNED = ["verified_in_app", "can_shuffle_options"]; // never overwritten on existing prod questions with --no-solutions
+const SOLUTION_FIELDS = ["solutions", "extra"]; // left alone in prod with --no-solutions
 const IGNORE_FIELDS = new Set(["_id", "updated_at"]); // a save with no real change is not a change
 
 // ---------------- helpers ----------------
@@ -52,7 +58,7 @@ const args = process.argv.slice(2);
 // Reject anything unexpected: a mistyped or unsplit option must never fall back to production.
 {
   const valued = new Set(["--target-uri", "--target-db", "--target-images", "--confirm"]);
-  const known = new Set([...valued, "--apply", "--solutions-only"]);
+  const known = new Set([...valued, "--apply", "--solutions-only", "--no-solutions", "--pyq"]);
   const positional = args[0] === "rollback" ? 2 : 1;
   for (let i = positional; i < args.length; i++) {
     if (!known.has(args[i])) {
@@ -110,6 +116,11 @@ function norm(v) {
 function changedFields(dev, prod) {
   const keys = new Set([...Object.keys(dev), ...Object.keys(prod)]);
   return [...keys].filter((k) => !IGNORE_FIELDS.has(k) && JSON.stringify(norm(dev[k])) !== JSON.stringify(norm(prod[k])));
+}
+function withoutSolutions(doc, extra = []) {
+  const d = { ...doc };
+  for (const f of [...SOLUTION_FIELDS, ...extra]) delete d[f];
+  return d;
 }
 function stripId(doc) {
   const { _id, ...rest } = doc;
@@ -178,16 +189,32 @@ async function buildPlan(dev, prod) {
     const items = [];
     for (const doc of d) {
       const before = pById.get(doc.id);
-      if (!before) items.push({ id: doc.id, kind: "new", doc });
+      if (!before) items.push({ id: doc.id, kind: "new", doc: flag("--no-solutions") && c === "questions" ? withoutSolutions(doc) : doc });
       else {
-        const fields = changedFields(doc, before);
-        if (fields.length) items.push({ id: doc.id, kind: "changed", fields, doc, before });
+        // --no-solutions: compare/write everything except solutions + extra (prod keeps its own values)
+        // verified_in_app / can_shuffle_options are owned by prod (dev copies are stale: a promotion on 2026-12-09 wiped them, then restored)
+        // user rule 2026-12-11: dev is the source of truth; verified_in_app / can_shuffle_options ARE overwritten in prod (full sync). --no-solutions still skips solutions + those two flags (old mode).
+        const dd = flag("--no-solutions") && c === "questions" ? withoutSolutions(doc, PROD_OWNED) : doc;
+        const bb = flag("--no-solutions") && c === "questions" ? withoutSolutions(before, PROD_OWNED) : before;
+        const fields = changedFields(dd, bb);
+        if (fields.length) items.push({ id: doc.id, kind: "changed", fields, doc: dd, before });
       }
     }
     plan[c] = { items, prodOnly: p.filter((x) => !dIds.has(x.id)).map((x) => x.id) };
   }
 
   // questions (user rule 2026-11-27): FULL SYNC, no checks at all — active or not, verified or not, everything new/changed goes.
+  // Only exception: prod's unique index (question, answer) would reject a NEW question whose (question, answer) already
+  // exists in prod or earlier in this batch and abort the whole run -> hold those (prefer active, then lowest sr_no).
+  if (flag("--pyq")) return plan; // pyq collections have no (question, answer) unique index
+  const keyOf = (q) => JSON.stringify([q.question, q.answer]);
+  const taken = new Set((await prod.collection("questions").find({}, { projection: { question: 1, answer: 1 } }).toArray()).map(keyOf));
+  const newQ = plan.questions.items.filter((i) => i.kind === "new").sort((a, b) => (b.doc.is_active === true) - (a.doc.is_active === true) || (a.doc.sr_no ?? 0) - (b.doc.sr_no ?? 0));
+  for (const it of newQ) {
+    const k = keyOf(it.doc);
+    if (taken.has(k)) it.hold = "duplicate question+answer, prod unique index";
+    else taken.add(k);
+  }
   return plan;
 }
 
@@ -289,6 +316,22 @@ async function imagePlan(dev, plan, localImages, prodTarget) {
   return { copy, missingLocal, listFile };
 }
 
+// --pyq: every file under images/<folder>/pyq (checksum compare against prod)
+async function pyqImagePlan(localImages, prodTarget) {
+  const root = path.join(localImages, "pyq");
+  const list = [];
+  const walk = (d) => { for (const e of fs.readdirSync(d, { withFileTypes: true })) { const f = path.join(d, e.name); if (e.isDirectory()) walk(f); else list.push(path.relative(localImages, f).split(path.sep).join("/")); } };
+  if (fs.existsSync(root)) walk(root);
+  if (!list.length) return { copy: [], missingLocal: [] };
+  const listFile = path.join(os.tmpdir(), `promote-files-${process.pid}.txt`);
+  fs.writeFileSync(listFile, list.join("\n") + "\n");
+  const dest = prodTarget.test ? prodTarget.imagesDir + "/" : `${VPS_HOST}:${prodTarget.imagesDir}/`;
+  const rsh = prodTarget.test ? [] : ["-e", `ssh -i ${VPS_KEY}`];
+  const out = execFileSync("rsync", ["-rcn", "--itemize-changes", `--files-from=${listFile}`, ...rsh, localImages + "/", dest], { encoding: "utf8", maxBuffer: 256 << 20 });
+  const copy = out.split("\n").filter((l) => /^[<>]f/.test(l)).map((l) => ({ file: l.replace(/^\S+\s+/, ""), isNew: /^[<>]f\+{3}/.test(l) }));
+  return { copy, missingLocal: [], listFile };
+}
+
 // ---------------- report ----------------
 function printPlan(examKey, plan, img) {
   console.log(`\n=== Promote ${examKey}: dev -> prod ===`);
@@ -331,20 +374,36 @@ async function apply(examKey, plan, img, prodT) {
   save();
 
   try {
-    // Batched: log the batch (with "before" states for rollback) once, then one bulkWrite per 1,000 docs.
-    // (Saving the whole log before every single write made big promotions take hours.)
-    const BATCH = 1000;
+    // Fast path: log ALL writes of a collection up front (one save per collection; rollback is idempotent so
+    // logging docs that were never written is harmless), then write in big unordered batches, several in parallel.
+    // New docs use insertOne (no upsert lookup); changed docs use updateOne.
+    if (flag("--pyq")) {
+      await prodT.db.collection("pyq_papers").createIndex({ id: 1 }, { unique: true });
+      await prodT.db.collection("pyq_papers").createIndex({ slug: 1 }, { unique: true });
+      await prodT.db.collection("pyq_questions").createIndex({ id: 1 }, { unique: true });
+      await prodT.db.collection("pyq_questions").createIndex({ paper_id: 1, q_no: 1 }, { unique: true });
+      await prodT.db.collection("pyq_paragraphs").createIndex({ id: 1 }, { unique: true });
+    }
+    const BATCH = 5000, PAR = 4;
     for (const c of COLLECTIONS) {
       const items = plan[c].items.filter((i) => !i.hold);
-      for (let i = 0; i < items.length; i += BATCH) {
-        const part = items.slice(i, i + BATCH);
-        for (const it of part) log.writes.push({ collection: c, id: it.id, before: it.before ? stripId(it.before) : null });
-        save();
-        await prodT.db.collection(c).bulkWrite(
-          part.map((it) => ({ updateOne: { filter: { id: it.id }, update: { $set: stripId(it.doc) }, upsert: true } })),
-          { ordered: true }
-        );
-        if (items.length > BATCH) process.stdout.write(`\r${c}: ${Math.min(i + BATCH, items.length)}/${items.length}`);
+      if (!items.length) continue;
+      for (const it of items) log.writes.push({ collection: c, id: it.id, before: it.before ? stripId(it.before) : null });
+      save();
+      const batches = [];
+      for (let i = 0; i < items.length; i += BATCH) batches.push(items.slice(i, i + BATCH));
+      let done = 0;
+      for (let b = 0; b < batches.length; b += PAR) {
+        await Promise.all(batches.slice(b, b + PAR).map(async (part) => {
+          await prodT.db.collection(c).bulkWrite(
+            part.map((it) => it.kind === "new"
+              ? { insertOne: { document: { ...stripId(it.doc) } } }
+              : { updateOne: { filter: { id: it.id }, update: { $set: stripId(it.doc) }, upsert: true } }),
+            { ordered: false }
+          );
+          done += part.length;
+          if (items.length > BATCH) process.stdout.write(`\r${c}: ${done}/${items.length}`);
+        }));
       }
       if (items.length > BATCH) process.stdout.write("\n");
     }
@@ -379,11 +438,12 @@ async function rollbackWith(prodT, log) {
   const rev = [...log.writes].reverse();
   for (let i = 0; i < rev.length; ) {
     const c = rev[i].collection;
-    const ops = [];
-    while (i < rev.length && rev[i].collection === c && ops.length < 1000) {
+    const ops = [], delIds = [];
+    while (i < rev.length && rev[i].collection === c && ops.length + delIds.length < 5000) {
       const w = rev[i++];
-      ops.push(w.before ? { replaceOne: { filter: { id: w.id }, replacement: w.before } } : { deleteOne: { filter: { id: w.id } } });
+      if (w.before) ops.push({ replaceOne: { filter: { id: w.id }, replacement: w.before } }); else delIds.push(w.id);
     }
+    if (delIds.length) ops.push({ deleteMany: { filter: { id: { $in: delIds } } } });
     await prodT.db.collection(c).bulkWrite(ops, { ordered: true });
   }
   if (log.images?.length) {
@@ -443,7 +503,13 @@ async function main() {
       : `TARGET: PRODUCTION ${VPS_HOST} database ${prodT.db.databaseName}`);
     const dev = devClient.db(EXAMS[examKey].db);
     let plan, img;
-    if (flag("--solutions-only")) {
+    if (flag("--pyq")) {
+      if (flag("--solutions-only") || flag("--no-solutions")) throw new Error("--pyq cannot be combined with --solutions-only/--no-solutions");
+      COLLECTIONS = PYQ_COLLECTIONS;
+      console.log("MODE: --pyq (past-year papers: pyq_papers, pyq_paragraphs, pyq_questions + images/<exam>/pyq)");
+      plan = await buildPlan(dev, prodT.db);
+      img = await pyqImagePlan(path.join(DEV_DATA, "images", EXAMS[examKey].imagesFolder), prodT);
+    } else if (flag("--solutions-only")) {
       console.log("MODE: --solutions-only (clear solutions that are empty in dev; nothing else is written)");
       const s = await buildSolutionsPlan(dev, prodT.db);
       plan = s.plan;

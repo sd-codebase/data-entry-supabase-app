@@ -19,6 +19,15 @@ export const IMAGES_ROOT = path.join(DEV_DATA, "images", exam.imagesFolder);
 
 const g = globalThis as unknown as { _devMongo?: Promise<MongoClient> };
 
+/** All exam database names (dev). */
+export const ALL_EXAM_DBS: string[] = Object.values(EXAMS as Record<string, { db: string }>).map((e) => e.db);
+
+/** Another exam's dev database on the same Mongo (used to keep merged copies in step with their source). */
+export async function getOtherDb(name: string): Promise<Db> {
+  await getDb();
+  return (await g._devMongo!).db(name);
+}
+
 export async function getDb(): Promise<Db> {
   if (!g._devMongo) {
     g._devMongo = new MongoClient(MONGODB_URI, { serverSelectionTimeoutMS: 5000 })

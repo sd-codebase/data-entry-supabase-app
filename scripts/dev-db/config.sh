@@ -22,6 +22,7 @@ exam_info() {
     neet)        echo "neet neet-backend neet" ;;
     jeeadvanced) echo "jee-advanced jeeadvanced-backend jeeadvanced" ;;
     mpscgs)      echo "mpsc-gs mpscgs-backend mpscgs" ;;
+    policebharti) echo "police-bharti policebharti-backend policebharti" ;;
     *) return 1 ;;
   esac
 }

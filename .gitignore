@@ -46,3 +46,6 @@ next-env.d.ts
 # sql script in public folder
 /public/*.sql
 /public/row-data/*
+# Local-only (never push): manual question review + one-off prod scripts
+src/app/api/review/
+scripts/dev-db/restore-flags.mjs
