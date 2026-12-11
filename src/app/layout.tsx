@@ -88,6 +88,15 @@ export default function RootLayout({
                       },
                     },
                     {
+                      name: "pyq-papers",
+                      list: "/pyq-papers",
+                      meta: {
+                        canDelete: false,
+                        icon: <FileDoneOutlined />,
+                        label: "PYQ papers",
+                      },
+                    },
+                    {
                       name: "questions-list",
                       list: "/questions-list",
                       meta: {
